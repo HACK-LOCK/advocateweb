@@ -48,6 +48,7 @@
   window.CONFIG = {
     SUPABASE_URL: activeUrl,
     SUPABASE_ANON_KEY: activeKey,
+    SUPABASE_PROXY: false,
     source: isValidUrl(savedUrl) ? 'localStorage' : 'default',
 
     // Checks if valid Supabase credentials have been configured
@@ -95,6 +96,7 @@
 
       this.SUPABASE_URL = url;
       this.SUPABASE_ANON_KEY = key;
+      this.SUPABASE_PROXY = Boolean(serverConfig.SUPABASE_PROXY);
       this.source = 'environment';
 
       if (window.DataStore && typeof window.DataStore.invalidateCache === 'function') {

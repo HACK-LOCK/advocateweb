@@ -2,8 +2,48 @@
 // Uses only Node.js built-in modules - no npm dependencies required.
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
+
+function getActiveSupabaseConfig() {
+  const envUrl =
+    process.env.SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    process.env.PUBLIC_SUPABASE_URL ||
+    '';
+  const envKey =
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.PUBLIC_SUPABASE_ANON_KEY ||
+    '';
+  const useEnv = envUrl && envKey && !envUrl.includes('fucneugflbekdybbdfes');
+  return {
+    SUPABASE_URL: (useEnv ? envUrl : 'https://owywsfvejuugtihsessz.supabase.co').replace(/\/+$/, ''),
+    SUPABASE_ANON_KEY: useEnv ? envKey : 'sb_publishable_8aET-jmT9qjwkK7jJXoClg_ERW1ZtKV'
+  };
+}
+
+function readRequestBody(req, maxBytes = 5 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
 
 const PORT = Number(process.env.PORT) || 10000;
 const ROOT = __dirname;
@@ -50,30 +90,88 @@ const server = http.createServer((req, res) => {
   }
 
   // Deployment-level Supabase settings for the browser app.
-  // Only public (anon) credentials are exposed here - never a service_role key.
+  // Only public (anon/publishable) credentials are exposed here - never a service_role key.
   if (pathname === '/api/config') {
-    const envUrl =
-      process.env.SUPABASE_URL ||
-      process.env.NEXT_PUBLIC_SUPABASE_URL ||
-      process.env.VITE_SUPABASE_URL ||
-      process.env.PUBLIC_SUPABASE_URL ||
-      '';
-    const envKey =
-      process.env.SUPABASE_ANON_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      process.env.VITE_SUPABASE_ANON_KEY ||
-      process.env.PUBLIC_SUPABASE_ANON_KEY ||
-      '';
-    const useEnv = envUrl && envKey && !envUrl.includes('fucneugflbekdybbdfes');
+    const active = getActiveSupabaseConfig();
     const config = {
-      SUPABASE_URL: useEnv ? envUrl : 'https://owywsfvejuugtihsessz.supabase.co',
-      SUPABASE_ANON_KEY: useEnv ? envKey : 'sb_publishable_8aET-jmT9qjwkK7jJXoClg_ERW1ZtKV'
+      ...active,
+      SUPABASE_PROXY: true
     };
     return send(res, 200, JSON.stringify(config), {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store'
     });
+  }
+
+  // Same-origin proxy for Supabase PostgREST (/api/supabase/rest/v1/...)
+  // Bypasses ISP/DNS/adblocker/CORS restrictions on direct *.supabase.co calls from the browser.
+  if (pathname.startsWith('/api/supabase/')) {
+    const reqUrl = new URL(req.url, 'http://localhost');
+    const subPath = pathname.slice('/api/supabase'.length);
+    if (!subPath.startsWith('/rest/v1/')) {
+      return send(res, 403, JSON.stringify({ error: 'Forbidden proxy path' }), {
+        'Content-Type': 'application/json; charset=utf-8'
+      });
+    }
+
+    const active = getActiveSupabaseConfig();
+    const targetUrl = new URL(active.SUPABASE_URL + subPath + reqUrl.search);
+
+    readRequestBody(req)
+      .then((bodyBuf) => {
+        const outHeaders = {
+          'apikey': active.SUPABASE_ANON_KEY,
+          'Authorization': 'Bearer ' + active.SUPABASE_ANON_KEY,
+          'Content-Type': req.headers['content-type'] || 'application/json',
+          'Accept': req.headers['accept'] || 'application/json'
+        };
+        if (req.headers['prefer']) outHeaders['Prefer'] = req.headers['prefer'];
+        if (req.headers['range']) outHeaders['Range'] = req.headers['range'];
+        if (bodyBuf.length > 0) outHeaders['Content-Length'] = bodyBuf.length;
+
+        const proxyReq = https.request(
+          targetUrl,
+          {
+            method: req.method,
+            headers: outHeaders
+          },
+          (proxyRes) => {
+            const respChunks = [];
+            proxyRes.on('data', (c) => respChunks.push(c));
+            proxyRes.on('end', () => {
+              const respHeaders = {
+                'Cache-Control': 'no-store'
+              };
+              if (proxyRes.headers['content-type']) {
+                respHeaders['Content-Type'] = proxyRes.headers['content-type'];
+              }
+              if (proxyRes.headers['content-range']) {
+                respHeaders['Content-Range'] = proxyRes.headers['content-range'];
+              }
+              send(res, proxyRes.statusCode || 200, Buffer.concat(respChunks), respHeaders);
+            });
+          }
+        );
+
+        proxyReq.on('error', (err) => {
+          send(res, 502, JSON.stringify({ error: 'Supabase proxy error: ' + err.message }), {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store'
+          });
+        });
+
+        if (bodyBuf.length > 0) {
+          proxyReq.write(bodyBuf);
+        }
+        proxyReq.end();
+      })
+      .catch((err) => {
+        send(res, 400, JSON.stringify({ error: err.message }), {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store'
+        });
+      });
+    return;
   }
 
   if (pathname === '/' || pathname === '/index.html') {

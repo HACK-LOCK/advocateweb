@@ -602,7 +602,16 @@ window.DataStore = {
   },
 
   async _supabaseFetch(path, options = {}) {
-    const url = `${window.CONFIG.SUPABASE_URL}/rest/v1/${path}`;
+    const isHttpOrigin =
+      typeof window !== 'undefined' &&
+      window.location &&
+      (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+    const canUseProxy =
+      isHttpOrigin &&
+      (window.CONFIG.SUPABASE_PROXY || window.CONFIG.source !== 'localStorage');
+
+    const proxyUrl = `/api/supabase/rest/v1/${path}`;
+    const directUrl = `${window.CONFIG.SUPABASE_URL}/rest/v1/${path}`;
     const headers = {
       'apikey': window.CONFIG.SUPABASE_ANON_KEY,
       'Authorization': `Bearer ${window.CONFIG.SUPABASE_ANON_KEY}`,
@@ -610,7 +619,21 @@ window.DataStore = {
       ...(options.headers || {})
     };
 
-    const response = await fetch(url, { ...options, headers });
+    let response = null;
+    if (canUseProxy) {
+      try {
+        const proxyResp = await fetch(proxyUrl, { ...options, headers });
+        if (proxyResp.status !== 404 && proxyResp.status !== 405) {
+          response = proxyResp;
+        }
+      } catch (proxyErr) {
+        console.warn('Same-origin Supabase proxy unavailable, trying direct URL:', proxyErr);
+      }
+    }
+
+    if (!response) {
+      response = await fetch(directUrl, { ...options, headers });
+    }
     if (!response.ok) {
       const errText = await response.text();
       throw new Error(`Supabase error (${response.status}): ${errText}`);
