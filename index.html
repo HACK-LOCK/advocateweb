@@ -4,7 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
   <title>Advocate Customer &amp; Billing Portal</title>
-  <link rel="stylesheet" href="css/style.css?v=9.2">
+  <style>
+    /* Critical initial paint guards against unstyled flash on slow/interrupted CSS loads */
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; margin: 0; background: #fff; color: #0f172a; }
+    .app-drawer { position: fixed; top: 0; left: 0; height: 100%; transform: translateX(-105%); visibility: hidden; }
+    .drawer-overlay { position: fixed; inset: 0; opacity: 0; visibility: hidden; }
+    .modal-overlay, #item-options-menu, #form-container, #stock-section, #history-section { display: none; }
+  </style>
+  <link id="main-stylesheet" rel="stylesheet" href="css/style.css?v=9.3" onerror="var l=this;if(!l.dataset.retried){l.dataset.retried='1';setTimeout(function(){l.href='css/style.css?v=9.3&r='+Date.now();},200);}">
 </head>
 <body>
   <div class="app-container">
@@ -723,8 +730,8 @@
   </div>
 
   <!-- Scripts -->
-  <script src="js/config.js?v=9.2"></script>
-  <script src="js/supabase.js?v=9.2"></script>
-  <script src="js/app.js?v=9.2"></script>
+  <script src="js/config.js?v=9.3"></script>
+  <script src="js/supabase.js?v=9.3"></script>
+  <script src="js/app.js?v=9.3"></script>
 </body>
 </html>

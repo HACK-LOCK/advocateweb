@@ -292,24 +292,32 @@
       console.warn('Error loading draft:', draftErr);
     }
 
-    // 2. Load items & customers with resilient fallbacks
+    // 2. Instant paint from local cache (0ms), then parallel background sync from Supabase
     try {
-      allPriceItems = await window.DataStore.getPriceItems();
-      renderPriceItemsInForm();
-    } catch (itemsErr) {
-      console.warn('Initial price items load error:', itemsErr);
-    }
-
-    try {
-      await loadAndRenderCustomers();
-    } catch (custErr) {
-      console.warn('Initial customers load error:', custErr);
-    }
-
-    try {
+      allPriceItems = window.DataStore.getCachedPriceItemsSync();
+      const cachedCustomers = window.DataStore.getCachedCustomersSync();
+      if (cachedCustomers && cachedCustomers.length > 0) {
+        renderCustomerCardsList(cachedCustomers, null, null);
+      }
       updateDrawerCounts();
-    } catch (drawerErr) {
-      console.warn('Error updating drawer counts:', drawerErr);
+    } catch (cacheErr) {
+      console.warn('Instant cache render skipped:', cacheErr);
+    }
+
+    try {
+      const [freshItems] = await Promise.all([
+        window.DataStore.getPriceItems().catch(e => { console.warn('Initial price items load error:', e); return null; }),
+        loadAndRenderCustomers().catch(e => { console.warn('Initial customers load error:', e); return null; })
+      ]);
+      if (freshItems) {
+        allPriceItems = freshItems;
+      }
+      if (currentTab === 'new-customer') {
+        renderPriceItemsInForm();
+      }
+      updateDrawerCounts();
+    } catch (syncErr) {
+      console.warn('Background init sync error:', syncErr);
     }
   }
 
@@ -328,6 +336,9 @@
     if (customersSection) customersSection.style.display = (tab === 'stock' || tab === 'history' || tab === 'new-customer') ? 'none' : 'block';
 
     if (tab === 'new-customer') {
+      if (priceItemsList && priceItemsList.children.length === 0 && allPriceItems.length > 0) {
+        renderPriceItemsInForm();
+      }
       formContainer.style.display = 'block';
       if (searchSection) searchSection.style.display = 'none';
       if (headerSearchBar) headerSearchBar.style.display = 'none';
@@ -1873,7 +1884,16 @@
         hasPhoneReminderPrompted = false;
 
         renderPriceItemsInForm();
-        setTab('customers');
+        currentTab = 'customers';
+        if (navNewCustomer) navNewCustomer.classList.remove('active');
+        if (navCustomers) navCustomers.classList.add('active');
+        if (stockSection) stockSection.style.display = 'none';
+        if (historySection) historySection.style.display = 'none';
+        if (customersSection) customersSection.style.display = 'block';
+        formContainer.style.display = 'none';
+        if (headerSearchBar) headerSearchBar.style.display = 'flex';
+        if (floatingBottomBar) floatingBottomBar.style.display = 'block';
+        checkAndShowDraftBar();
         await loadAndRenderCustomers();
       }
     } catch (err) {
@@ -1883,6 +1903,41 @@
       isSaving = false;
       btnSave.disabled = false;
       btnSave.textContent = 'Save Customer';
+    }
+  }
+
+  function renderCustomerCardsList(customers, itemsMap, filterQuery) {
+    if (!customersGrid) return;
+
+    if (!customers || customers.length === 0) {
+      customersGrid.innerHTML = '';
+      if (emptyState) {
+        emptyState.style.display = 'block';
+        emptyState.textContent = filterQuery ? 'No customers match your search.' : 'No customers found';
+      }
+      if (drawerTotalCustomers) drawerTotalCustomers.textContent = '0';
+      return;
+    }
+
+    if (emptyState) emptyState.style.display = 'none';
+    const fragment = document.createDocumentFragment();
+
+    customers.forEach(cust => {
+      const items = Array.isArray(cust.items)
+        ? cust.items
+        : (Array.isArray(cust.customer_items)
+          ? cust.customer_items
+          : ((itemsMap && itemsMap[cust.id]) || []));
+
+      const card = createCustomerCardElement(cust, items);
+      fragment.appendChild(card);
+    });
+
+    customersGrid.innerHTML = '';
+    customersGrid.appendChild(fragment);
+
+    if (drawerTotalCustomers) {
+      drawerTotalCustomers.textContent = customers.length;
     }
   }
 
@@ -1897,39 +1952,22 @@
 
       if (currentSeq !== renderSequence) return;
 
-      customersGrid.innerHTML = '';
-
       if (!customers || customers.length === 0) {
-        emptyState.style.display = 'block';
-        emptyState.textContent = filterQuery ? 'No customers match your search.' : 'No customers found';
-        if (drawerTotalCustomers) drawerTotalCustomers.textContent = '0';
+        renderCustomerCardsList([], null, filterQuery);
         return;
       }
 
-      emptyState.style.display = 'none';
+      const missingIds = customers
+        .filter(c => !Array.isArray(c.items) && !Array.isArray(c.customer_items))
+        .map(c => c.id);
 
-      const customerIds = customers.map(c => c.id);
-      const itemsMap = await window.DataStore.getCustomerItemsForCustomers(customerIds);
+      const itemsMap = missingIds.length > 0
+        ? await window.DataStore.getCustomerItemsForCustomers(missingIds)
+        : null;
 
       if (currentSeq !== renderSequence) return;
 
-      customersGrid.innerHTML = '';
-      const fragment = document.createDocumentFragment();
-
-      customers.forEach(cust => {
-        const items = (cust.customer_items && cust.customer_items.length > 0)
-          ? cust.customer_items
-          : (itemsMap[cust.id] || []);
-
-        const card = createCustomerCardElement(cust, items);
-        fragment.appendChild(card);
-      });
-
-      customersGrid.appendChild(fragment);
-
-      if (drawerTotalCustomers) {
-        drawerTotalCustomers.textContent = customers.length;
-      }
+      renderCustomerCardsList(customers, itemsMap, filterQuery);
     } catch (err) {
       console.error('Failed to load customers:', err);
     }

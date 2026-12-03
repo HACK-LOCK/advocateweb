@@ -970,10 +970,49 @@ window.DataStore = {
   },
 
   // Automatic Stock Deduction when customer items are added/saved
+  getCachedPriceItemsSync() {
+    if (Array.isArray(this._cache.priceItems) && this._cache.priceItems.length > 0) {
+      return this._cache.priceItems;
+    }
+    try {
+      const local = JSON.parse(window.localStorage.getItem('portal_price_items') || '[]');
+      return sortPriceItems(local.map(normalizePriceItem).filter(Boolean));
+    } catch {
+      return [];
+    }
+  },
+
+  getCachedCustomersSync() {
+    if (Array.isArray(this._cache.customers)) {
+      return this._cache.customers;
+    }
+    try {
+      const local = JSON.parse(window.localStorage.getItem('portal_customers') || '[]');
+      const deduped = deduplicateCustomerList(local);
+      deduped.sort((a, b) => {
+        const dateDiff = new Date(b.customer_date || b.created_at) - new Date(a.customer_date || a.created_at);
+        if (dateDiff !== 0) return dateDiff;
+        return new Date(b.created_at || 0) - new Date(a.created_at || 0);
+      });
+      const now = Date.now();
+      for (const c of deduped) {
+        if (Array.isArray(c.items)) {
+          this._cache.customerItems.set(c.id, { items: c.items, timestamp: now });
+        }
+      }
+      return deduped;
+    } catch {
+      return [];
+    }
+  },
+
   async deductStock(billItems, context = {}) {
     if (!billItems || billItems.length === 0) return;
-    const currentItems = await this.getPriceItems();
+    const currentItems = this.getCachedPriceItemsSync().length > 0
+      ? this.getCachedPriceItemsSync()
+      : await this.getPriceItems();
     let hasChanges = false;
+    const pendingTasks = [];
 
     for (const billItem of billItems) {
       const itemId = String(billItem.price_item_id || billItem.id || '');
@@ -986,31 +1025,32 @@ window.DataStore = {
         const before = parseInt(item.stockPieces, 10) || 0;
         const newStock = Math.max(0, before - totalPiecesDeducted);
         item.stockPieces = newStock;
+        item.stock_pieces = newStock;
         hasChanges = true;
 
-        if (this.isSupabase()) {
-          try {
-            await this._supabaseFetch(`price_items?id=eq.${item.id}`, {
+        if (this.isSupabase() && isValidUuid(String(item.id))) {
+          pendingTasks.push(
+            this._supabaseFetch(`price_items?id=eq.${item.id}`, {
               method: 'PATCH',
               headers: { 'Prefer': 'return=minimal' },
               body: JSON.stringify({ stock_pieces: newStock })
-            });
-          } catch (err) {
-            console.warn('Could not update stock in Supabase:', err);
-          }
+            }).catch(err => console.warn('Could not update stock in Supabase:', err))
+          );
         }
 
         if (before !== newStock) {
-          await this.recordStockMovement({
-            price_item_id: item.id,
-            item_name: item.name,
-            movement_type: 'sale',
-            quantity_delta: newStock - before,
-            quantity_before: before,
-            quantity_after: newStock,
-            note: context.customerName ? `Sold to ${context.customerName}` : 'Sold in customer bill',
-            reference_id: context.customerId || null
-          });
+          pendingTasks.push(
+            this.recordStockMovement({
+              price_item_id: item.id,
+              item_name: item.name,
+              movement_type: 'sale',
+              quantity_delta: newStock - before,
+              quantity_before: before,
+              quantity_after: newStock,
+              note: context.customerName ? `Sold to ${context.customerName}` : 'Sold in customer bill',
+              reference_id: context.customerId || null
+            })
+          );
         }
       }
     }
@@ -1019,6 +1059,9 @@ window.DataStore = {
       window.localStorage.setItem('portal_price_items', JSON.stringify(currentItems));
       this._cache.priceItems = currentItems;
       this._cache.priceItemsTime = Date.now();
+    }
+    if (pendingTasks.length > 0) {
+      await Promise.all(pendingTasks);
     }
     return currentItems;
   },
@@ -1101,7 +1144,7 @@ window.DataStore = {
     });
 
     for (const c of deduped) {
-      if (c.items && c.items.length > 0) {
+      if (Array.isArray(c.items)) {
         this._cache.customerItems.set(c.id, {
           items: c.items,
           timestamp: now
@@ -1146,7 +1189,7 @@ window.DataStore = {
 
     for (const mid of missingIds) {
       const cust = allCustomers.find(c => c && c.id === mid);
-      if (cust && cust.items && cust.items.length > 0) {
+      if (cust && Array.isArray(cust.items)) {
         result[mid] = cust.items;
         this._cache.customerItems.set(mid, { items: cust.items, timestamp: now });
       } else {

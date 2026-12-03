@@ -94,15 +94,18 @@
       if (!isValidUrl(url) || !isValidKey(key)) return false;
       if (url.includes(DEAD_PROJECT_REF)) return false;
 
+      const changed = (this.SUPABASE_URL !== url || this.SUPABASE_ANON_KEY !== key);
       this.SUPABASE_URL = url;
       this.SUPABASE_ANON_KEY = key;
       this.SUPABASE_PROXY = Boolean(serverConfig.SUPABASE_PROXY);
       this.source = 'environment';
 
-      if (window.DataStore && typeof window.DataStore.invalidateCache === 'function') {
-        window.DataStore.invalidateCache();
+      if (changed) {
+        if (window.DataStore && typeof window.DataStore.invalidateCache === 'function') {
+          window.DataStore.invalidateCache();
+        }
+        window.dispatchEvent(new CustomEvent('portal:config-updated'));
       }
-      window.dispatchEvent(new CustomEvent('portal:config-updated'));
       return true;
     }
   };

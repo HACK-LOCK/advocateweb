@@ -5,6 +5,27 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
+const crypto = require('crypto');
+
+const STATIC_CACHE = new Map();
+
+function loadStaticAsset(filePath, ext) {
+  const cached = STATIC_CACHE.get(filePath);
+  if (cached) return cached;
+
+  const raw = fs.readFileSync(filePath);
+  const gzipped = zlib.gzipSync(raw, { level: 6 });
+  const etag = '"' + crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16) + '"';
+  const entry = {
+    raw,
+    gzipped,
+    etag,
+    mime: MIME_TYPES[ext] || 'application/octet-stream'
+  };
+  STATIC_CACHE.set(filePath, entry);
+  return entry;
+}
 
 function getActiveSupabaseConfig() {
   const envUrl =
@@ -139,8 +160,10 @@ const server = http.createServer((req, res) => {
             const respChunks = [];
             proxyRes.on('data', (c) => respChunks.push(c));
             proxyRes.on('end', () => {
+              const rawBody = Buffer.concat(respChunks);
               const respHeaders = {
-                'Cache-Control': 'no-store'
+                'Cache-Control': 'no-store',
+                'Vary': 'Accept-Encoding'
               };
               if (proxyRes.headers['content-type']) {
                 respHeaders['Content-Type'] = proxyRes.headers['content-type'];
@@ -148,7 +171,19 @@ const server = http.createServer((req, res) => {
               if (proxyRes.headers['content-range']) {
                 respHeaders['Content-Range'] = proxyRes.headers['content-range'];
               }
-              send(res, proxyRes.statusCode || 200, Buffer.concat(respChunks), respHeaders);
+              const acceptGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
+              if (acceptGzip && rawBody.length > 512) {
+                respHeaders['Content-Encoding'] = 'gzip';
+                zlib.gzip(rawBody, { level: 5 }, (gzErr, gzBuf) => {
+                  if (gzErr) {
+                    delete respHeaders['Content-Encoding'];
+                    return send(res, proxyRes.statusCode || 200, rawBody, respHeaders);
+                  }
+                  return send(res, proxyRes.statusCode || 200, gzBuf, respHeaders);
+                });
+              } else {
+                send(res, proxyRes.statusCode || 200, rawBody, respHeaders);
+              }
             });
           }
         );
@@ -190,17 +225,41 @@ const server = http.createServer((req, res) => {
     return notFound(res);
   }
 
-  fs.readFile(filePath, (err, data) => {
-    if (err) {
-      return notFound(res);
-    }
+  const ext = path.extname(filePath).toLowerCase();
+  let asset;
+  try {
+    asset = loadStaticAsset(filePath, ext);
+  } catch {
+    return notFound(res);
+  }
 
-    const ext = path.extname(filePath).toLowerCase();
-    send(res, 200, data, {
-      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-cache'
+  const reqUrl = new URL(req.url, 'http://localhost');
+  const isVersionedAsset = ext !== '.html' && reqUrl.searchParams.has('v');
+  const cacheControl = isVersionedAsset
+    ? 'public, max-age=604800, immutable'
+    : 'no-cache';
+
+  if (req.headers['if-none-match'] === asset.etag) {
+    res.writeHead(304, {
+      'ETag': asset.etag,
+      'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff'
     });
-  });
+    return res.end();
+  }
+
+  const acceptGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
+  const headers = {
+    'Content-Type': asset.mime,
+    'Cache-Control': cacheControl,
+    'ETag': asset.etag,
+    'Vary': 'Accept-Encoding'
+  };
+  if (acceptGzip) {
+    headers['Content-Encoding'] = 'gzip';
+    return send(res, 200, asset.gzipped, headers);
+  }
+  send(res, 200, asset.raw, headers);
 });
 
 server.listen(PORT, () => {
