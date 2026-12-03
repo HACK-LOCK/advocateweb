@@ -879,10 +879,29 @@
     return `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
   }
 
+  function showToast(message, isError = false) {
+    if (!message) return;
+    let container = document.getElementById('app-toast-container');
+    if (!container) {
+      container = document.createElement('div');
+      container.id = 'app-toast-container';
+      container.style.cssText = 'position:fixed;bottom:84px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;flex-direction:column;gap:8px;max-width:92vw;pointer-events:none;';
+      document.body.appendChild(container);
+    }
+    const toast = document.createElement('div');
+    toast.textContent = String(message);
+    toast.style.cssText = `padding:10px 16px;border-radius:8px;font-size:13px;font-weight:500;color:#fff;box-shadow:0 6px 20px rgba(0,0,0,0.18);pointer-events:auto;background:${isError ? '#b91c1c' : '#1f2937'};`;
+    container.appendChild(toast);
+    setTimeout(() => {
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    }, isError ? 5000 : 2800);
+  }
+
   function getSalesUnitLabel(item) {
     if (!item) return 'piece';
-    const u = (item.sales_unit || 'piece').toLowerCase();
+    const u = (item.sales_unit || item.salesUnit || 'piece').toLowerCase();
     if (u === 'sheet') return 'sheet';
+    if (u === 'pair') return 'pair';
     if (u === 'unit') return 'unit';
     return 'piece';
   }
@@ -1319,7 +1338,7 @@
     itemHistoryModal.style.display = 'flex';
 
     try {
-      const history = await window.DataStore.getItemPriceHistory(item.id);
+      const history = await window.DataStore.getItemPriceHistory(item);
       renderItemHistoryModal(history);
     } catch {
       if (historyList) {
@@ -1328,11 +1347,15 @@
     }
   }
 
-  function renderItemHistoryModal(history) {
+  function renderItemHistoryModal(historyData) {
     if (!historyList) return;
     historyList.innerHTML = '';
 
-    if (!history || history.length === 0) {
+    const entries = Array.isArray(historyData)
+      ? historyData
+      : (historyData && Array.isArray(historyData.entries) ? historyData.entries : []);
+
+    if (entries.length === 0) {
       const note = document.createElement('div');
       note.className = 'empty-items-notice';
       note.textContent = 'No price changes recorded yet. Changes made during customer billing will appear here.';
@@ -1340,13 +1363,19 @@
       return;
     }
 
-    history.forEach(entry => {
+    entries.forEach(entry => {
       const card = document.createElement('div');
       card.className = 'history-entry-card';
 
-      const dt = formatHistoryDate(entry.recorded_at, true);
-      const isOverride = entry.change_source === 'bill_override';
-      const custPart = entry.customer_name ? ` (for ${entry.customer_name})` : '';
+      const dt = formatHistoryDate(entry.date || entry.recorded_at, true);
+      const isOverride = entry.type === 'bill' || entry.change_source === 'bill_override';
+      const custName = entry.customerName || entry.customer_name || '';
+      const custPart = custName ? ` (for ${custName})` : '';
+      const notes = entry.notes || (
+        entry.type === 'price' && !isNaN(entry.oldPrice)
+          ? `Price updated from ${formatCurrency(entry.oldPrice)} to ${formatCurrency(entry.price)}`
+          : (entry.type === 'bill' ? `Qty: ${entry.quantity || 1} · Total: ${formatCurrency(entry.lineTotal || entry.price)}` : '')
+      );
 
       card.innerHTML = `
         <div class="history-entry-top">
@@ -1367,7 +1396,7 @@
             </span>
           ` : ''}
         </div>
-        ${entry.notes ? `<div class="history-notes">${escapeHtml(entry.notes)}</div>` : ''}
+        ${notes ? `<div class="history-notes">${escapeHtml(notes)}</div>` : ''}
       `;
 
       historyList.appendChild(card);
@@ -1806,7 +1835,10 @@
           item_name: item.name,
           quantity: qty,
           unit_price: unitPrice,
-          line_total: lineTotal
+          line_total: lineTotal,
+          sales_unit: item.sales_unit || item.salesUnit || 'piece',
+          pieces_per_unit: parseInt(item.pieces_per_unit !== undefined ? item.pieces_per_unit : (item.piecesPerUnit || 1), 10) || 1,
+          unit_description: item.unit_description || item.unitDescription || ''
         });
       });
 
@@ -1823,6 +1855,11 @@
       }
 
       if (saved) {
+        if (window.DataStore && window.DataStore.lastSyncError) {
+          showToast('Saved locally, but Supabase sync failed: ' + window.DataStore.lastSyncError, true);
+        } else {
+          showToast(editingCustomerId ? 'Bill updated & synced' : 'Bill saved & synced');
+        }
         cancelCustomerEdit();
         window.localStorage.removeItem('portal_form_draft');
         fieldName.value = '';
@@ -2943,7 +2980,6 @@
         <div class="price-item-left">
           <div class="price-item-text">
             <span class="price-item-name">${escapeHtml(it.name)}</span>
-            <span class="price-item-meta">${escapeHtml(getItemPackagingText(it))}</span>
             ${stockText ? `<span class="price-item-stock">${escapeHtml(stockText)}</span>` : ''}
           </div>
         </div>

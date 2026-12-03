@@ -116,17 +116,46 @@ function sortPriceItems(items) {
 
 function normalizePriceItem(it) {
   if (!it) return null;
+  let name = it.name || '';
+  let price = parseFloat(it.price) || 0;
+  let baseCost = it.base_cost !== undefined ? parseFloat(it.base_cost) : (it.baseCost !== undefined ? parseFloat(it.baseCost) : 0);
+  const salesUnit = it.sales_unit || it.salesUnit || 'piece';
+  const piecesPerUnit = parseInt(it.pieces_per_unit !== undefined ? it.pieces_per_unit : (it.piecesPerUnit !== undefined ? it.piecesPerUnit : 1), 10) || 1;
+  const stockPieces = parseInt(it.stock_pieces !== undefined ? it.stock_pieces : (it.stockPieces !== undefined ? it.stockPieces : 0), 10) || 0;
+  let unitDescription = it.unit_description || it.unitDescription || '';
+
+  // Clean up legacy Notary 450/440 seed values
+  if (String(it.id) === '10000000-0000-4000-8000-000000000006') {
+    if (name.trim().toLowerCase() === 'notary (₹450 base)') {
+      name = 'Notary (₹540 Base)';
+    }
+    if (price === 440 || price === 450) {
+      price = 540;
+    }
+    if (baseCost === 450) {
+      baseCost = 540;
+    }
+    if (unitDescription.includes('450 base') || unitDescription.includes('440 per sheet')) {
+      unitDescription = '1 sheet = 108 pcs · ₹540 base · sold at ₹540 per sheet';
+    }
+  }
+
   return {
     ...it,
     id: String(it.id),
-    name: it.name || '',
+    name,
     category: it.category || 'General',
-    price: parseFloat(it.price) || 0,
-    baseCost: it.base_cost !== undefined ? parseFloat(it.base_cost) : (it.baseCost !== undefined ? parseFloat(it.baseCost) : 0),
-    salesUnit: it.sales_unit || it.salesUnit || 'piece',
-    piecesPerUnit: parseInt(it.pieces_per_unit !== undefined ? it.pieces_per_unit : (it.piecesPerUnit !== undefined ? it.piecesPerUnit : 1), 10),
-    stockPieces: parseInt(it.stock_pieces !== undefined ? it.stock_pieces : (it.stockPieces !== undefined ? it.stockPieces : 0), 10),
-    unitDescription: it.unit_description || it.unitDescription || '',
+    price,
+    baseCost,
+    base_cost: baseCost,
+    salesUnit,
+    sales_unit: salesUnit,
+    piecesPerUnit,
+    pieces_per_unit: piecesPerUnit,
+    stockPieces,
+    stock_pieces: stockPieces,
+    unitDescription,
+    unit_description: unitDescription,
     is_active: it.is_active !== undefined ? it.is_active : true
   };
 }
@@ -172,8 +201,9 @@ function deduplicateCustomerList(customers) {
 }
 
 window.DataStore = {
-  CATALOG_VERSION: 'v6_packaged_catalog_2026',
+  CATALOG_VERSION: 'v7_packaged_catalog_2026_540',
   _isSavingCustomer: false,
+  lastSyncError: null,
 
   // 30-60 second cache mechanism
   _cache: {
@@ -240,11 +270,24 @@ window.DataStore = {
           changed_fields: localEntry.changed_fields || null,
           created_at: localEntry.created_at
         };
-        const res = await this._supabaseFetch('customer_history', {
-          method: 'POST',
-          headers: { 'Prefer': 'return=representation' },
-          body: JSON.stringify(payload)
-        });
+        let res = null;
+        try {
+          res = await this._supabaseFetch('customer_history', {
+            method: 'POST',
+            headers: { 'Prefer': 'return=representation' },
+            body: JSON.stringify(payload)
+          });
+        } catch (histErr) {
+          if (payload.event_type === 'payment_update') {
+            res = await this._supabaseFetch('customer_history', {
+              method: 'POST',
+              headers: { 'Prefer': 'return=representation' },
+              body: JSON.stringify({ ...payload, event_type: 'updated' })
+            });
+          } else {
+            throw histErr;
+          }
+        }
         if (res && res[0]) {
           const saved = { ...localEntry, ...res[0], id: res[0].id || localEntry.id };
           const idx = local.findIndex(h => String(h.id) === String(localEntry.id));
@@ -572,7 +615,18 @@ window.DataStore = {
       const errText = await response.text();
       throw new Error(`Supabase error (${response.status}): ${errText}`);
     }
-    return response.json();
+    if (response.status === 204) {
+      return null;
+    }
+    const text = await response.text();
+    if (!text || !text.trim()) {
+      return null;
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
   },
 
   // Get price items (cached 45s)
@@ -586,7 +640,7 @@ window.DataStore = {
     if (this.isSupabase()) {
       try {
         const data = await this._supabaseFetch('price_items?select=*&is_active=eq.true&order=created_at.asc');
-        if (Array.isArray(data)) {
+        if (Array.isArray(data) && data.length > 0) {
           const normalized = sortPriceItems(data.map(normalizePriceItem).filter(Boolean));
           this._cache.priceItems = normalized;
           this._cache.priceItemsTime = now;
@@ -642,6 +696,7 @@ window.DataStore = {
     if (this.isSupabase()) {
       try {
         const payload = {
+          ...(isValidUuid(newItem.id) ? { id: newItem.id } : {}),
           name: newItem.name,
           price: newItem.price,
           category: newItem.category,
@@ -763,11 +818,29 @@ window.DataStore = {
           payload.unit_description = updated.unitDescription;
         }
 
-        await this._supabaseFetch(`price_items?id=eq.${id}`, {
+        const patchRes = await this._supabaseFetch(`price_items?id=eq.${id}`, {
           method: 'PATCH',
           headers: { 'Prefer': 'return=representation' },
           body: JSON.stringify(payload)
         });
+        if ((!Array.isArray(patchRes) || patchRes.length === 0) && isValidUuid(String(id))) {
+          await this._supabaseFetch('price_items', {
+            method: 'POST',
+            headers: { 'Prefer': 'resolution=merge-duplicates,return=representation' },
+            body: JSON.stringify({
+              id: String(id),
+              name: updated.name,
+              category: updated.category || 'General',
+              price: updated.price,
+              base_cost: updated.baseCost || 0,
+              sales_unit: updated.salesUnit || 'piece',
+              pieces_per_unit: updated.piecesPerUnit || 1,
+              stock_pieces: updated.stockPieces || 0,
+              unit_description: updated.unitDescription || '',
+              is_active: true
+            })
+          });
+        }
       } catch (e) {
         console.warn('Could not update price item in Supabase:', e);
       }
@@ -799,9 +872,14 @@ window.DataStore = {
   // Build a combined history for one price item:
   // - every recorded price change
   // - every past bill where this item was used
-  async getItemPriceHistory(item) {
-    if (!item) {
+  async getItemPriceHistory(itemOrId) {
+    if (!itemOrId) {
       return { currentPrice: 0, entries: [] };
+    }
+    let item = itemOrId;
+    if (typeof itemOrId !== 'object') {
+      const allItems = await this.getPriceItems();
+      item = allItems.find(it => String(it.id) === String(itemOrId)) || { id: String(itemOrId), name: '', price: 0 };
     }
 
     const itemId = String(item.id);
@@ -946,7 +1024,10 @@ window.DataStore = {
               item_name: it.item_name || it.name || 'Item',
               quantity: parseInt(it.quantity, 10) || 1,
               unit_price: parseFloat(it.unit_price || it.price || 0),
-              line_total: parseFloat(it.line_total || ((it.unit_price || it.price || 0) * (it.quantity || 1)))
+              line_total: parseFloat(it.line_total || ((it.unit_price || it.price || 0) * (it.quantity || 1))),
+              sales_unit: it.sales_unit || null,
+              pieces_per_unit: parseInt(it.pieces_per_unit, 10) || 1,
+              unit_description: it.unit_description || ''
             }));
 
             // Pre-seed items cache for instant customer card rendering
@@ -966,11 +1047,20 @@ window.DataStore = {
             };
           });
 
-          const dedupedData = deduplicateCustomerList(formattedData);
-          this._cache.customers = dedupedData;
+          // Keep any customers marked _localOnly that have not synced to Supabase yet
+          const existingLocal = JSON.parse(window.localStorage.getItem('portal_customers') || '[]');
+          const remoteIds = new Set(formattedData.map(c => String(c.id)));
+          const unsyncedLocal = existingLocal.filter(c => c && c._localOnly && !remoteIds.has(String(c.id)));
+          const combined = deduplicateCustomerList([...unsyncedLocal, ...formattedData]);
+          combined.sort((a, b) => {
+            const dateDiff = new Date(b.customer_date || b.created_at) - new Date(a.customer_date || a.created_at);
+            if (dateDiff !== 0) return dateDiff;
+            return new Date(b.created_at || 0) - new Date(a.created_at || 0);
+          });
+          this._cache.customers = combined;
           this._cache.customersTime = now;
-          window.localStorage.setItem('portal_customers', JSON.stringify(dedupedData));
-          return dedupedData;
+          window.localStorage.setItem('portal_customers', JSON.stringify(combined));
+          return combined;
         }
       } catch (e) {
         console.warn('Supabase fetch failed for customers, using localStorage:', e);
@@ -1095,6 +1185,103 @@ window.DataStore = {
     return result;
   },
 
+  async searchCustomers(query) {
+    const customers = await this.getCustomers();
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return customers;
+
+    const customerIds = customers.map(c => c.id);
+    const itemsMap = await this.getCustomerItemsForCustomers(customerIds);
+
+    return customers.filter(c => {
+      const items = (c.items && c.items.length > 0) ? c.items : (itemsMap[c.id] || []);
+      const itemNames = items.map(it => it.item_name || it.name || '').join(' ');
+      const haystack = [
+        c.name || '',
+        c.phone || '',
+        c.address || '',
+        c.problem || '',
+        c.customer_date || '',
+        c.payment_status || '',
+        itemNames
+      ].join(' ').toLowerCase();
+      return haystack.includes(q);
+    });
+  },
+
+  async _insertCustomerRowSupabase(payload) {
+    try {
+      return await this._supabaseFetch('customers', {
+        method: 'POST',
+        headers: { 'Prefer': 'return=representation' },
+        body: JSON.stringify(payload)
+      });
+    } catch (err) {
+      // Retry without newer optional columns if remote Supabase schema wasn't migrated yet
+      const msg = String(err && err.message || '');
+      if (msg.includes('PGRST204') || msg.includes('42703') || msg.includes('paid_amount') || msg.includes('payment_status')) {
+        const corePayload = {
+          customer_date: payload.customer_date,
+          case_time: payload.case_time,
+          name: payload.name,
+          phone: payload.phone,
+          address: payload.address,
+          problem: payload.problem,
+          total: payload.total
+        };
+        return await this._supabaseFetch('customers', {
+          method: 'POST',
+          headers: { 'Prefer': 'return=representation' },
+          body: JSON.stringify(corePayload)
+        });
+      }
+      throw err;
+    }
+  },
+
+  async _insertCustomerItemsSupabase(customerId, items) {
+    if (!items || items.length === 0) return [];
+    const buildPayload = (includePid, includeExtraCols) => items.map(it => {
+      const pid = it.price_item_id || it.id;
+      const row = {
+        customer_id: customerId,
+        price_item_id: (includePid && isValidUuid(String(pid || ''))) ? String(pid) : null,
+        item_name: it.item_name || it.name || 'Item',
+        quantity: parseInt(it.quantity, 10) || 1,
+        unit_price: parseFloat(it.unit_price !== undefined ? it.unit_price : (it.price || 0)) || 0,
+        line_total: parseFloat(it.line_total !== undefined ? it.line_total : ((it.unit_price || it.price || 0) * (it.quantity || 1))) || 0
+      };
+      if (includeExtraCols) {
+        row.sales_unit = it.sales_unit || it.salesUnit || 'piece';
+        row.pieces_per_unit = parseInt(it.pieces_per_unit !== undefined ? it.pieces_per_unit : (it.piecesPerUnit || 1), 10) || 1;
+        row.unit_description = it.unit_description || it.unitDescription || '';
+      }
+      return row;
+    });
+
+    const attempts = [
+      () => buildPayload(true, true),
+      () => buildPayload(false, true),
+      () => buildPayload(false, false)
+    ];
+
+    let lastErr = null;
+    for (const makePayload of attempts) {
+      try {
+        const res = await this._supabaseFetch('customer_items', {
+          method: 'POST',
+          headers: { 'Prefer': 'return=representation' },
+          body: JSON.stringify(makePayload())
+        });
+        return Array.isArray(res) ? res : [];
+      } catch (err) {
+        lastErr = err;
+        console.warn('customer_items insert attempt failed, retrying fallback:', err && err.message);
+      }
+    }
+    throw lastErr;
+  },
+
   // Save new customer with strict single-execution idempotency & stock deduction
   async saveCustomer(customerData, billItems) {
     if (this._isSavingCustomer) {
@@ -1102,6 +1289,7 @@ window.DataStore = {
       return null;
     }
     this._isSavingCustomer = true;
+    this.lastSyncError = null;
 
     try {
       const localCustomers = JSON.parse(window.localStorage.getItem('portal_customers') || '[]');
@@ -1127,15 +1315,15 @@ window.DataStore = {
         id: it.id || ((typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : 'it_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5)),
         item_name: it.item_name || it.name,
         quantity: parseInt(it.quantity, 10) || 1,
-        unit_price: parseFloat(it.unit_price || it.price || 0),
-        line_total: parseFloat(it.line_total || ((it.unit_price || it.price || 0) * (it.quantity || 1))),
+        unit_price: parseFloat(it.unit_price !== undefined ? it.unit_price : (it.price || 0)),
+        line_total: parseFloat(it.line_total !== undefined ? it.line_total : ((it.unit_price || it.price || 0) * (it.quantity || 1))),
         price_item_id: it.price_item_id || it.id || null,
-        sales_unit: it.sales_unit || null,
-        pieces_per_unit: parseInt(it.pieces_per_unit, 10) || 1,
-        unit_description: it.unit_description || ''
+        sales_unit: it.sales_unit || it.salesUnit || null,
+        pieces_per_unit: parseInt(it.pieces_per_unit !== undefined ? it.pieces_per_unit : (it.piecesPerUnit || 1), 10) || 1,
+        unit_description: it.unit_description || it.unitDescription || ''
       }));
 
-      const paidAmount = parseFloat(customerData.paid_amount != null ? customerData.paid_amount : 0);
+      const paidAmount = parseFloat(customerData.paid_amount != null ? customerData.paid_amount : 0) || 0;
       const totalAmount = parseFloat(customerData.total) || 0;
       const paymentStatus = customerData.payment_status || (paidAmount >= totalAmount && totalAmount > 0 ? 'paid' : (paidAmount > 0 ? 'partial' : 'due'));
 
@@ -1152,30 +1340,13 @@ window.DataStore = {
         payment_status: paymentStatus,
         created_at: nowIso,
         updated_at: nowIso,
-        items: formattedItems
+        items: formattedItems,
+        _localOnly: this.isSupabase() ? true : false
       };
 
-      // Automatic Stock Deduction
-      if (billItems && billItems.length > 0) {
-        await this.deductStock(billItems, { customerId: tempId, customerName: newCustomer.name });
-      }
-
-      // Save to localStorage immediately without duplicates
-      const existingIdx = localCustomers.findIndex(c => c.id === tempId);
-      const isNewLocalInsert = existingIdx === -1;
-      if (isNewLocalInsert) {
-        localCustomers.unshift(newCustomer);
-        window.localStorage.setItem('portal_customers', JSON.stringify(localCustomers));
-        await this.recordCustomerHistory({
-          customer_id: newCustomer.id,
-          customer_name: newCustomer.name || 'Customer',
-          event_type: 'created',
-          details: `New customer added${newCustomer.problem ? ` (${newCustomer.problem})` : ''}`,
-          changed_fields: ''
-        });
-      }
-
-      // Cache update for immediate responsive UI
+      // Save to localStorage immediately for instant UI responsiveness
+      localCustomers.unshift(newCustomer);
+      window.localStorage.setItem('portal_customers', JSON.stringify(localCustomers));
       this._cache.customers = localCustomers;
       this._cache.customersTime = Date.now();
       this._cache.customerItems.set(tempId, {
@@ -1197,67 +1368,70 @@ window.DataStore = {
             payment_status: newCustomer.payment_status
           };
 
-          const custRes = await this._supabaseFetch('customers', {
-            method: 'POST',
-            headers: { 'Prefer': 'return=representation' },
-            body: JSON.stringify(custPayload)
-          });
+          const custRes = await this._insertCustomerRowSupabase(custPayload);
 
           if (custRes && custRes[0]) {
             const savedCust = custRes[0];
             const realId = savedCust.id;
 
-            if (billItems && billItems.length > 0) {
-              const itemsPayload = billItems.map(it => {
-                const pid = it.price_item_id || it.id;
-                return {
+            let savedItems = formattedItems;
+            if (formattedItems.length > 0) {
+              const insertedItems = await this._insertCustomerItemsSupabase(realId, formattedItems);
+              if (insertedItems && insertedItems.length > 0) {
+                savedItems = insertedItems.map(it => ({
+                  id: it.id,
                   customer_id: realId,
-                  price_item_id: isValidUuid(pid) ? pid : null,
-                  item_name: it.item_name || it.name,
+                  price_item_id: it.price_item_id || null,
+                  item_name: it.item_name || 'Item',
                   quantity: parseInt(it.quantity, 10) || 1,
-                  unit_price: parseFloat(it.unit_price || it.price || 0),
-                  line_total: parseFloat(it.line_total || ((it.unit_price || it.price || 0) * (it.quantity || 1))),
-                  sales_unit: it.sales_unit || 'piece',
+                  unit_price: parseFloat(it.unit_price || 0),
+                  line_total: parseFloat(it.line_total || ((it.unit_price || 0) * (it.quantity || 1))),
+                  sales_unit: it.sales_unit || null,
                   pieces_per_unit: parseInt(it.pieces_per_unit, 10) || 1,
                   unit_description: it.unit_description || ''
-                };
-              });
-
-              await this._supabaseFetch('customer_items', {
-                method: 'POST',
-                headers: { 'Prefer': 'return=minimal' },
-                body: JSON.stringify(itemsPayload)
-              });
+                }));
+              }
             }
 
-            // Update in-memory customer and local storage cleanly
             newCustomer.id = realId;
+            newCustomer.items = savedItems;
+            delete newCustomer._localOnly;
 
-            // Cache items for the real Supabase ID
+            this._cache.customerItems.delete(tempId);
             this._cache.customerItems.set(realId, {
-              items: formattedItems,
+              items: savedItems,
               timestamp: Date.now()
             });
 
-            // Update localCustomers array
             const targetIdx = localCustomers.findIndex(c => c.id === tempId || c.id === realId);
             if (targetIdx !== -1) {
-              localCustomers[targetIdx].id = realId;
-              localCustomers[targetIdx].items = formattedItems;
+              localCustomers[targetIdx] = newCustomer;
             } else {
-              localCustomers[0] = newCustomer;
+              localCustomers.unshift(newCustomer);
             }
 
             window.localStorage.setItem('portal_customers', JSON.stringify(localCustomers));
             this._cache.customers = localCustomers;
             this._cache.customersTime = Date.now();
-
-            return newCustomer;
           }
         } catch (e) {
-          console.warn('Failed to insert customer to Supabase:', e);
+          this.lastSyncError = e && e.message ? e.message : 'Failed to save customer to Supabase';
+          console.error('Failed to insert customer/bill to Supabase:', e);
         }
       }
+
+      // Automatic Stock Deduction & History using final customer ID
+      if (billItems && billItems.length > 0) {
+        await this.deductStock(billItems, { customerId: newCustomer.id, customerName: newCustomer.name });
+      }
+
+      await this.recordCustomerHistory({
+        customer_id: newCustomer.id,
+        customer_name: newCustomer.name || 'Customer',
+        event_type: 'created',
+        details: `New customer added${newCustomer.problem ? ` (${newCustomer.problem})` : ''}`,
+        changed_fields: ''
+      });
 
       return newCustomer;
     } finally {
@@ -1266,10 +1440,11 @@ window.DataStore = {
   },
 
   async updateCustomer(customerId, customerData, billItems) {
+    this.lastSyncError = null;
     try {
       const localCustomers = JSON.parse(window.localStorage.getItem('portal_customers') || '[]');
       const nowIso = new Date().toISOString();
-      const paidAmount = parseFloat(customerData.paid_amount != null ? customerData.paid_amount : 0);
+      const paidAmount = parseFloat(customerData.paid_amount != null ? customerData.paid_amount : 0) || 0;
       const totalAmount = parseFloat(customerData.total) || 0;
       const paymentStatus = customerData.payment_status || (paidAmount >= totalAmount && totalAmount > 0 ? 'paid' : (paidAmount > 0 ? 'partial' : 'due'));
 
@@ -1277,12 +1452,12 @@ window.DataStore = {
         id: it.id || ((typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : 'it_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5)),
         item_name: it.item_name || it.name,
         quantity: parseInt(it.quantity, 10) || 1,
-        unit_price: parseFloat(it.unit_price || it.price || 0),
-        line_total: parseFloat(it.line_total || ((it.unit_price || it.price || 0) * (it.quantity || 1))),
+        unit_price: parseFloat(it.unit_price !== undefined ? it.unit_price : (it.price || 0)),
+        line_total: parseFloat(it.line_total !== undefined ? it.line_total : ((it.unit_price || it.price || 0) * (it.quantity || 1))),
         price_item_id: it.price_item_id || it.id || null,
-        sales_unit: it.sales_unit || null,
-        pieces_per_unit: parseInt(it.pieces_per_unit, 10) || 1,
-        unit_description: it.unit_description || ''
+        sales_unit: it.sales_unit || it.salesUnit || null,
+        pieces_per_unit: parseInt(it.pieces_per_unit !== undefined ? it.pieces_per_unit : (it.piecesPerUnit || 1), 10) || 1,
+        unit_description: it.unit_description || it.unitDescription || ''
       }));
 
       const existingIdx = localCustomers.findIndex(c => String(c.id) === String(customerId));
@@ -1304,29 +1479,7 @@ window.DataStore = {
         items: formattedItems
       };
 
-      if (existingIdx !== -1) {
-        localCustomers[existingIdx] = updatedCustomer;
-      } else {
-        localCustomers.unshift(updatedCustomer);
-      }
-      window.localStorage.setItem('portal_customers', JSON.stringify(localCustomers));
-
-      this._cache.customers = localCustomers;
-      this._cache.customersTime = Date.now();
-      this._cache.customerItems.set(customerId, {
-        items: formattedItems,
-        timestamp: Date.now()
-      });
-
-      await this.recordCustomerHistory({
-        customer_id: customerId,
-        customer_name: updatedCustomer.name || 'Customer',
-        event_type: 'updated',
-        details: `Customer bill updated (Total: ₹${totalAmount}, Paid: ₹${paidAmount}, Status: ${paymentStatus})`,
-        changed_fields: 'items, total, paid_amount, payment_status'
-      });
-
-      if (this.isSupabase() && isValidUuid(String(customerId))) {
+      if (this.isSupabase()) {
         try {
           const updatePayload = {
             customer_date: updatedCustomer.customer_date,
@@ -1341,43 +1494,98 @@ window.DataStore = {
             updated_at: nowIso
           };
 
-          await this._supabaseFetch(`customers?id=eq.${customerId}`, {
-            method: 'PATCH',
-            headers: { 'Prefer': 'return=minimal' },
-            body: JSON.stringify(updatePayload)
-          });
+          let targetId = String(customerId);
+          let patchRes = null;
 
-          await this._supabaseFetch(`customer_items?customer_id=eq.${customerId}`, {
+          if (isValidUuid(targetId)) {
+            try {
+              patchRes = await this._supabaseFetch(`customers?id=eq.${targetId}`, {
+                method: 'PATCH',
+                headers: { 'Prefer': 'return=representation' },
+                body: JSON.stringify(updatePayload)
+              });
+            } catch (patchErr) {
+              const msg = String(patchErr && patchErr.message || '');
+              if (msg.includes('PGRST204') || msg.includes('42703') || msg.includes('paid_amount') || msg.includes('payment_status')) {
+                patchRes = await this._supabaseFetch(`customers?id=eq.${targetId}`, {
+                  method: 'PATCH',
+                  headers: { 'Prefer': 'return=representation' },
+                  body: JSON.stringify({
+                    customer_date: updatedCustomer.customer_date,
+                    case_time: updatedCustomer.case_time,
+                    name: updatedCustomer.name,
+                    phone: updatedCustomer.phone,
+                    address: updatedCustomer.address,
+                    problem: updatedCustomer.problem,
+                    total: updatedCustomer.total
+                  })
+                });
+              } else {
+                throw patchErr;
+              }
+            }
+          }
+
+          // If row did not exist in Supabase yet (created offline or previously unsynced), insert it now
+          if (!Array.isArray(patchRes) || patchRes.length === 0) {
+            const inserted = await this._insertCustomerRowSupabase(updatePayload);
+            if (inserted && inserted[0]) {
+              targetId = inserted[0].id;
+              updatedCustomer.id = targetId;
+            }
+          }
+
+          await this._supabaseFetch(`customer_items?customer_id=eq.${targetId}`, {
             method: 'DELETE',
             headers: { 'Prefer': 'return=minimal' }
           });
 
           if (formattedItems.length > 0) {
-            const itemsPayload = formattedItems.map(it => {
-              const pid = it.price_item_id || it.id;
-              return {
-                customer_id: customerId,
-                price_item_id: isValidUuid(pid) ? pid : null,
-                item_name: it.item_name || it.name,
+            const insertedItems = await this._insertCustomerItemsSupabase(targetId, formattedItems);
+            if (insertedItems && insertedItems.length > 0) {
+              updatedCustomer.items = insertedItems.map(it => ({
+                id: it.id,
+                customer_id: targetId,
+                price_item_id: it.price_item_id || null,
+                item_name: it.item_name || 'Item',
                 quantity: parseInt(it.quantity, 10) || 1,
-                unit_price: parseFloat(it.unit_price || it.price || 0),
-                line_total: parseFloat(it.line_total || ((it.unit_price || it.price || 0) * (it.quantity || 1))),
-                sales_unit: it.sales_unit || 'piece',
+                unit_price: parseFloat(it.unit_price || 0),
+                line_total: parseFloat(it.line_total || ((it.unit_price || 0) * (it.quantity || 1))),
+                sales_unit: it.sales_unit || null,
                 pieces_per_unit: parseInt(it.pieces_per_unit, 10) || 1,
                 unit_description: it.unit_description || ''
-              };
-            });
-
-            await this._supabaseFetch('customer_items', {
-              method: 'POST',
-              headers: { 'Prefer': 'return=minimal' },
-              body: JSON.stringify(itemsPayload)
-            });
+              }));
+            }
           }
+          delete updatedCustomer._localOnly;
         } catch (supErr) {
-          console.warn('Supabase updateCustomer sync failed, local data is preserved:', supErr);
+          this.lastSyncError = supErr && supErr.message ? supErr.message : 'Failed to update customer in Supabase';
+          console.error('Supabase updateCustomer sync failed, local data is preserved:', supErr);
+          updatedCustomer._localOnly = true;
         }
       }
+
+      if (existingIdx !== -1) {
+        localCustomers[existingIdx] = updatedCustomer;
+      } else {
+        localCustomers.unshift(updatedCustomer);
+      }
+      window.localStorage.setItem('portal_customers', JSON.stringify(localCustomers));
+
+      this._cache.customers = localCustomers;
+      this._cache.customersTime = Date.now();
+      this._cache.customerItems.set(updatedCustomer.id, {
+        items: updatedCustomer.items,
+        timestamp: Date.now()
+      });
+
+      await this.recordCustomerHistory({
+        customer_id: updatedCustomer.id,
+        customer_name: updatedCustomer.name || 'Customer',
+        event_type: 'updated',
+        details: `Customer bill updated (Total: ₹${totalAmount}, Paid: ₹${paidAmount}, Status: ${paymentStatus})`,
+        changed_fields: 'items, total, paid_amount, payment_status'
+      });
 
       return updatedCustomer;
     } catch (err) {
@@ -1387,6 +1595,7 @@ window.DataStore = {
   },
 
   async updateCustomerPayment(customerId, paidAmount) {
+    this.lastSyncError = null;
     try {
       const localCustomers = JSON.parse(window.localStorage.getItem('portal_customers') || '[]');
       const nowIso = new Date().toISOString();
@@ -1407,14 +1616,6 @@ window.DataStore = {
       this._cache.customers = localCustomers;
       this._cache.customersTime = Date.now();
 
-      await this.recordCustomerHistory({
-        customer_id: customerId,
-        customer_name: customer.name || 'Customer',
-        event_type: 'payment_update',
-        details: `Payment updated: Collected ₹${paid} of ₹${total} (Remaining Due: ₹${Math.max(0, total - paid)}, Status: ${status.toUpperCase()})`,
-        changed_fields: 'paid_amount, payment_status'
-      });
-
       if (this.isSupabase() && isValidUuid(String(customerId))) {
         try {
           await this._supabaseFetch(`customers?id=eq.${customerId}`, {
@@ -1427,9 +1628,18 @@ window.DataStore = {
             })
           });
         } catch (e) {
+          this.lastSyncError = e && e.message ? e.message : 'Payment sync failed';
           console.warn('Supabase updateCustomerPayment sync failed, local state preserved:', e);
         }
       }
+
+      await this.recordCustomerHistory({
+        customer_id: customerId,
+        customer_name: customer.name || 'Customer',
+        event_type: 'payment_update',
+        details: `Payment updated: Collected ₹${paid} of ₹${total} (Remaining Due: ₹${Math.max(0, total - paid)}, Status: ${status.toUpperCase()})`,
+        changed_fields: 'paid_amount, payment_status'
+      });
 
       return customer;
     } catch (err) {
@@ -1440,6 +1650,7 @@ window.DataStore = {
 
   // Soft-delete a customer bill: archive to deleted_bills, remove from UI/localStorage
   async deleteCustomer(customerId) {
+    this.lastSyncError = null;
     try {
       const localCustomers = JSON.parse(window.localStorage.getItem('portal_customers') || '[]');
       const idx = localCustomers.findIndex(c => String(c.id) === String(customerId));
@@ -1453,8 +1664,8 @@ window.DataStore = {
         try {
           const payload = {
             original_customer_id: customerId,
-            customer_data: JSON.stringify(customer),
-            bill_items: JSON.stringify(items),
+            customer_data: customer,
+            bill_items: items,
             deleted_at: new Date().toISOString(),
             deleted_reason: 'User deleted'
           };
@@ -1463,8 +1674,12 @@ window.DataStore = {
             headers: { 'Prefer': 'return=minimal' },
             body: JSON.stringify(payload)
           });
+        } catch (archiveErr) {
+          console.warn('Could not archive deleted bill to Supabase deleted_bills:', archiveErr);
+        }
 
-          // Also delete from customers table in Supabase
+        try {
+          // Delete from customers table in Supabase (customer_items cascades too)
           await this._supabaseFetch(`customer_items?customer_id=eq.${customerId}`, {
             method: 'DELETE',
             headers: { 'Prefer': 'return=minimal' }
@@ -1474,7 +1689,8 @@ window.DataStore = {
             headers: { 'Prefer': 'return=minimal' }
           });
         } catch (e) {
-          console.warn('Could not archive deleted bill to Supabase:', e);
+          this.lastSyncError = e && e.message ? e.message : 'Delete sync failed';
+          console.warn('Could not remove deleted bill from Supabase:', e);
         }
       }
 

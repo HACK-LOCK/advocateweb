@@ -174,6 +174,16 @@ values
   ('10000000-0000-4000-8000-000000000007', 'Notary (₹900 Base)', 'Notary', 900, 900, 'sheet', 180, 180, '1 sheet = 180 pcs · ₹900 per sheet · auto price, editable', true)
 on conflict (id) do nothing;
 
+-- Ensure legacy Notary seed row is corrected to ₹540 if it was previously seeded as ₹440 / ₹450
+update public.price_items
+set
+  name = 'Notary (₹540 Base)',
+  price = case when price in (440, 450) then 540 else price end,
+  base_cost = 540,
+  unit_description = '1 sheet = 108 pcs · ₹540 base · sold at ₹540 per sheet'
+where id = '10000000-0000-4000-8000-000000000006'
+  and (name ilike '%450%' or price in (440, 450) or unit_description ilike '%450%');
+
 -- ---------------------------------------------------------------------------
 -- Soft-deleted bills archive table
 -- Bills deleted from the UI are archived here, never permanently lost
