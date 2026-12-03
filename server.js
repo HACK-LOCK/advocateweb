@@ -52,20 +52,23 @@ const server = http.createServer((req, res) => {
   // Deployment-level Supabase settings for the browser app.
   // Only public (anon) credentials are exposed here - never a service_role key.
   if (pathname === '/api/config') {
+    const envUrl =
+      process.env.SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      process.env.PUBLIC_SUPABASE_URL ||
+      '';
+    const envKey =
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.PUBLIC_SUPABASE_ANON_KEY ||
+      '';
+    const useEnv = envUrl && envKey && !envUrl.includes('fucneugflbekdybbdfes');
     const config = {
-      SUPABASE_URL:
-        process.env.SUPABASE_URL ||
-        process.env.NEXT_PUBLIC_SUPABASE_URL ||
-        process.env.VITE_SUPABASE_URL ||
-        process.env.PUBLIC_SUPABASE_URL ||
-        'https://fucneugflbekdybbdfes.supabase.co',
-      SUPABASE_ANON_KEY:
-        process.env.SUPABASE_ANON_KEY ||
-        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
-        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-        process.env.VITE_SUPABASE_ANON_KEY ||
-        process.env.PUBLIC_SUPABASE_ANON_KEY ||
-        'sb_publishable_uMmTd-bOmBUBQKRWSR1_fQ_KFPuC19_'
+      SUPABASE_URL: useEnv ? envUrl : 'https://owywsfvejuugtihsessz.supabase.co',
+      SUPABASE_ANON_KEY: useEnv ? envKey : 'sb_publishable_8aET-jmT9qjwkK7jJXoClg_ERW1ZtKV'
     };
     return send(res, 200, JSON.stringify(config), {
       'Content-Type': 'application/json; charset=utf-8',

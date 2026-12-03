@@ -2,16 +2,16 @@
 // Credentials are read in this order:
 //   1. Deployment environment variables exposed by /api/config (Render)
 //   2. Values saved in-app via Cloud Sync (browser localStorage)
-//   3. Default production project credentials (fucneugflbekdybbdfes)
+//   3. Default production project credentials (owywsfvejuugtihsessz)
 
 (function () {
   'use strict';
 
-  const DEFAULT_URL = 'https://fucneugflbekdybbdfes.supabase.co';
-  const DEFAULT_KEY = 'sb_publishable_uMmTd-bOmBUBQKRWSR1_fQ_KFPuC19_';
+  const DEFAULT_URL = 'https://owywsfvejuugtihsessz.supabase.co';
+  const DEFAULT_KEY = 'sb_publishable_8aET-jmT9qjwkK7jJXoClg_ERW1ZtKV';
   const PLACEHOLDER_URL = 'YOUR_SUPABASE_URL';
   const PLACEHOLDER_KEY = 'YOUR_SUPABASE_ANON_KEY';
-  const OLD_PROJECT_REF = 'owywsfvejuugtihsessz';
+  const DEAD_PROJECT_REF = 'fucneugflbekdybbdfes';
 
   function isValidUrl(url) {
     return Boolean(
@@ -35,7 +35,7 @@
   let savedUrl = window.localStorage.getItem('portal_supabase_url') || '';
   let savedKey = window.localStorage.getItem('portal_supabase_anon_key') || '';
 
-  if (savedUrl && savedUrl.includes(OLD_PROJECT_REF)) {
+  if (savedUrl && savedUrl.includes(DEAD_PROJECT_REF)) {
     window.localStorage.removeItem('portal_supabase_url');
     window.localStorage.removeItem('portal_supabase_anon_key');
     savedUrl = '';
@@ -91,6 +91,7 @@
       ).trim();
 
       if (!isValidUrl(url) || !isValidKey(key)) return false;
+      if (url.includes(DEAD_PROJECT_REF)) return false;
 
       this.SUPABASE_URL = url;
       this.SUPABASE_ANON_KEY = key;
